@@ -13,9 +13,14 @@ import {
 
 import { chargePayment } from "./payment-processor.service.js";
 
+interface ProcessPaymentResult {
+  payment: Payment;
+  created: boolean; // false: another request had already created it
+}
+
 export async function processPayment(
   input: CreatePaymentInput
-): Promise<Payment> {
+): Promise<ProcessPaymentResult> {
   const paymentId = randomUUID();
 
   const pendingPayment = await createPayment({
@@ -24,15 +29,35 @@ export async function processPayment(
     status: "PENDING",
   });
 
+  // Another request inserted this payment first. Never charge again.
+  if (!pendingPayment) {
+    const existing = await findPaymentByIdempotencyKey(
+      input.userId,
+      input.idempotencyKey
+    );
+
+    if (!existing) {
+      throw new Error("Payment already exists but could not be loaded");
+    }
+
+    return { payment: existing, created: false };
+  }
+
   const processorResult = await chargePayment();
 
   if (processorResult === "SUCCESS") {
-    return updatePaymentStatus(paymentId, "SUCCESS");
+    return {
+      payment: await updatePaymentStatus(paymentId, "SUCCESS"),
+      created: true,
+    };
   }
 
   if (processorResult === "FAILED") {
-    return updatePaymentStatus(paymentId, "FAILED");
+    return {
+      payment: await updatePaymentStatus(paymentId, "FAILED"),
+      created: true,
+    };
   }
 
-  return pendingPayment;
+  return { payment: pendingPayment, created: true };
 }
