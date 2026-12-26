@@ -510,16 +510,33 @@ to:
 
 Configure the required environment variables.
 
-### 4. Apply Prisma migrations
+### 4. Generate the Prisma client
+
+```bash
+npm run generate
+```
+
+This creates the typed database client in `generated/`. The folder is not in Git, so the API cannot start without this step.
+
+### 5. Apply Prisma migrations
 
 ```bash
 npx prisma migrate dev
 ```
 
-### 5. Start the API
+### 6. Start the API
+
+For development, with automatic restart:
 
 ```bash
 npm run dev
+```
+
+Or run the compiled version:
+
+```bash
+npm run build
+npm start
 ```
 
 API:

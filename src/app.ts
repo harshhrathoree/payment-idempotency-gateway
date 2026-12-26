@@ -27,6 +27,12 @@ app.get("/metrics", async (_req, res) => {
   res.end(await register.metrics());
 });
 
+app.get("/health", (_req, res) => {
+  res.status(200).json({
+    status: "ok",
+  });
+});
+
 app.use(rateLimit);
 app.get("/api/v1/load-test", (req, res) => {
   res.status(200).json({
@@ -34,11 +40,6 @@ app.get("/api/v1/load-test", (req, res) => {
   });
 });
 
-app.get("/health", (_req, res) => {
-  res.status(200).json({
-    status: "ok",
-  });
-});
 app.use("/api/v1", paymentRoutes);
 
 export default app;
