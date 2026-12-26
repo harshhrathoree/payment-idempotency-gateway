@@ -1,674 +1,145 @@
 # Payment Idempotency Gateway
 
-A production-oriented payment API demonstrating **idempotency, concurrency control, distributed rate limiting, durable database guarantees, structured logging, observability, and load testing**.
+A payment API that charges a customer **once**, however many times the same request is sent.
 
-The project simulates a payment gateway where clients may retry requests because of network failures or timeouts. The system guarantees that the same idempotency key does not result in duplicate payment records, even when multiple requests arrive concurrently.
+A customer taps Pay. The server charges them, but the reply is lost on a bad network, so the app sends the request again. Without protection, the customer pays twice. This project shows that problem, the solution, and proof from Razorpay's own records.
 
----
+![Dashboard: without a shared key, 5 requests charge ₹2,500. With one key, 10 requests charge ₹500. With Razorpay, 6 requests lead to 1 captured payment.](docs/images/dashboard.png)
 
-## Architecture
+## How it works
 
-```text
-                         ┌──────────────────┐
-                         │      Client      │
-                         └────────┬─────────┘
-                                  │
-                                  ▼
-                         ┌──────────────────┐
-                         │   Node.js API    │
-                         │ Express + TS     │
-                         └────────┬─────────┘
-                                  │
-                         Rate Limiter
-                                  │
-                         Idempotency Layer
-                                  │
-                    ┌─────────────┴─────────────┐
-                    │                           │
-                    ▼                           ▼
-              ┌───────────┐              ┌─────────────┐
-              │   Redis   │              │ PostgreSQL  │
-              │           │              │   + Prisma  │
-              │ Cache     │              │             │
-              │ Lock      │              │ Durable     │
-              │ Rate limit│              │ uniqueness  │
-              └─────┬─────┘              └──────┬──────┘
-                    │                            │
-                    └──────────┬─────────────────┘
-                               │
-                               ▼
-                       ┌────────────────┐
-                       │ Payment        │
-                       │ Processor      │
-                       │ (Simulated)    │
-                       └────────────────┘
-
-
-        Observability
-        ─────────────
-
-        Node.js API
-             │
-          /metrics
-             │
-             ▼
-        ┌────────────┐
-        │ Prometheus │
-        └─────┬──────┘
-              │
-              ▼
-        ┌────────────┐
-        │  Grafana   │
-        └────────────┘
-```
-
----
-
-## Problem
-
-Payment APIs are vulnerable to duplicate operations when clients retry requests.
-
-For example:
+The client creates one `Idempotency-Key` per payment and sends the same key with every retry.
 
 ```text
-Client
-  │
-  │ POST /payments
-  ▼
-Payment API
-  │
-  │ processing...
-  │
-  │────── network timeout ──────► Client
-  │
-  │
-Client retries the same payment
-  │
-  ▼
-Payment API
+validate → cached reply? → lock → already in database? → charge → cache the reply → unlock
 ```
 
-Without idempotency, both requests can create separate payments.
+| Layer | Stops | If it fails |
+|---|---|---|
+| Redis cache, 1 hour | Retries after the payment finished | The database lookup finds the payment |
+| Redis lock, 10 seconds | Requests with the same key at the same time | The unique rule still blocks a second row |
+| PostgreSQL `UNIQUE(user_id, idempotency_key)` | Any duplicate, always | This is the final guarantee |
 
-The goal of this project is to make the payment operation **safe to retry**.
+**Redis coordinates requests. PostgreSQL guarantees correctness.**
 
----
+### What the API replies
 
-## Core Design
+| Situation | Status |
+|---|---|
+| Payment finished (`SUCCESS` or `FAILED`) | 201 |
+| Payment started, result not known yet (`PENDING`) | 202 |
+| Retry of a finished payment | 201 with the original payment |
+| Same key while the first request is running | 409: retry soon with the same key |
+| Same key with a different amount, currency or provider | 422 |
+| Too many requests from one user | 429 |
 
-The API accepts an `Idempotency-Key` with every payment request.
+### Razorpay
 
-```http
-POST /api/v1/payments
-Idempotency-Key: payment-123
-```
+1. `POST /api/v1/payments` with `"provider": "razorpay"` creates **one** Razorpay order.
+2. The customer pays in Razorpay Checkout.
+3. The server finds out in two independent ways: it **asks Razorpay** (`POST /api/v1/payments/:id/sync`), and Razorpay **sends a webhook** (`POST /webhooks/razorpay`).
 
-The system uses multiple layers of protection.
+The browser's word is never trusted. Webhooks must have a valid signature over the raw body, and each event is stored under Razorpay's event ID, so a repeated delivery changes nothing.
 
-### 1. Redis response cache
+## Run it
 
-Completed responses are cached using:
-
-```text
-idempotency:<key>
-```
-
-A retry can therefore return the original response without processing the payment again.
-
----
-
-### 2. Redis distributed lock
-
-Concurrent requests use:
-
-```text
-idempotency:lock:<key>
-```
-
-The lock is acquired atomically using Redis:
-
-```text
-SET key value NX EX
-```
-
-Only one request can process a particular idempotency key at a time.
-
-Concurrent requests receive:
-
-```http
-409 Conflict
-```
-
-instead of creating duplicate payments.
-
----
-
-### 3. PostgreSQL durable uniqueness
-
-Redis is not the final source of truth.
-
-The database contains:
-
-```text
-UNIQUE(user_id, idempotency_key)
-```
-
-This provides a durable correctness guarantee even if Redis state is lost or multiple application instances race.
-
----
-
-## Payment States
-
-```text
-             ┌──────────┐
-             │ PENDING  │
-             └────┬─────┘
-                  │
-          ┌───────┴────────┐
-          │                │
-          ▼                ▼
-      SUCCESS            FAILED
-```
-
-### SUCCESS
-
-```http
-201 Created
-```
-
-### FAILED
-
-```http
-201 Created
-```
-
-The payment operation was processed successfully, but the simulated processor rejected the payment.
-
-### TIMEOUT
-
-```http
-202 Accepted
-```
-
-The payment remains:
-
-```text
-PENDING
-```
-
-This models a situation where the processor does not provide a definitive result.
-
-A production implementation could later reconcile such payments through webhooks or an asynchronous reconciliation worker.
-
----
-
-## Rate Limiting
-
-The API uses a Redis-backed **token bucket** rate limiter.
-
-Configuration:
-
-```text
-Capacity:       3000 tokens
-Refill rate:    50 tokens/second
-```
-
-The rate limiter is implemented using a Redis Lua script so that token calculation and consumption happen atomically.
-
-When the bucket is exhausted:
-
-```http
-429 Too Many Requests
-```
-
-The API also returns:
-
-```http
-X-RateLimit-Limit
-X-RateLimit-Remaining
-Retry-After
-```
-
----
-
-## Observability
-
-The application uses **Pino** for structured JSON logging.
-
-Example events include:
-
-```text
-Payment request received
-Idempotency cache miss
-Idempotency lock acquired
-Processing payment
-Payment processed
-Payment response cached
-Idempotency lock released
-```
-
-Prometheus metrics are exposed through:
-
-```text
-GET /metrics
-```
-
-Custom metrics include:
-
-```text
-payment_requests_total
-payment_success_total
-payment_failed_total
-payment_timeout_total
-
-idempotency_cache_hit_total
-idempotency_cache_miss_total
-idempotency_conflict_total
-
-payment_processing_duration_seconds
-```
-
-Grafana is used to visualize the collected metrics.
-
----
-
-## Load Testing
-
-Load testing was performed using **k6**.
-
-### Payment Processing Benchmark
-
-Configuration:
-
-```text
-Virtual users:     100
-Duration:          30 seconds
-```
-
-Observed local benchmark:
-
-```text
-Requests:          1000
-Throughput:        ~32.56 req/s
-Average latency:   ~3.06 s
-p95 latency:       ~3.09 s
-Failures:          0%
-```
-
-The payment processor intentionally introduces a 3-second processing delay.
-
-These numbers are **local benchmark observations**, not a claimed production capacity.
-
----
-
-## Concurrent Idempotency Test
-
-Configuration:
-
-```text
-Concurrent requests: 100
-Same user:            yes
-Same idempotency key: yes
-```
-
-Result:
-
-```text
-Successful payments:       1
-Concurrent conflicts:     99
-Unique payment records:    1
-```
-
-This demonstrates the core invariant:
-
-> 100 concurrent requests using the same idempotency key must not create 100 payments.
-
-The Redis lock prevents concurrent processing, while PostgreSQL provides the durable uniqueness guarantee.
-
----
-
-## Rate Limiter Benchmark
-
-A lightweight endpoint was used to isolate the Redis rate limiter from payment-processing latency.
-
-Observed local benchmark:
-
-```text
-Requests:       ~141,701
-Generated rate: ~14,163 req/s
-Average latency: ~7 ms
-p95 latency:     ~10 ms
-```
-
-Approximately:
-
-```text
-~3,499 accepted
-~138,202 rate limited
-```
-
-The high throughput applies to the lightweight rate-limit endpoint and should **not** be interpreted as payment-processing throughput.
-
----
-
-## Failure Testing
-
-The system supports simulated processor outcomes through:
-
-```env
-PAYMENT_PROCESSOR_RESULT=SUCCESS
-```
-
-```env
-PAYMENT_PROCESSOR_RESULT=FAILED
-```
-
-```env
-PAYMENT_PROCESSOR_RESULT=TIMEOUT
-```
-
-Verified behavior:
-
-| Processor Result | Payment Status | HTTP Status |
-| ---------------- | -------------- | ----------: |
-| SUCCESS          | SUCCESS        |         201 |
-| FAILED           | FAILED         |         201 |
-| TIMEOUT          | PENDING        |         202 |
-
----
-
-## Technology Stack
-
-### Backend
-
-* Node.js
-* TypeScript
-* Express
-
-### Database
-
-* PostgreSQL
-* Prisma ORM
-
-### Distributed Systems
-
-* Redis
-* Redis Lua scripts
-* Distributed locking
-* Token bucket rate limiting
-
-### Observability
-
-* Pino
-* pino-http
-* Prometheus
-* Grafana
-
-### Testing / Benchmarking
-
-* k6
-
-### Infrastructure
-
-* Docker
-* Docker Compose
-
----
-
-## Project Structure
-
-```text
-payment-idempotency-gateway/
-│
-├── prisma/
-│   ├── migrations/
-│   └── schema.prisma
-│
-├── src/
-│   ├── config/
-│   │   ├── check-connections.ts
-│   │   ├── env.ts
-│   │   ├── logger.ts
-│   │   ├── metrics.ts
-│   │   ├── prisma.ts
-│   │   └── redis.ts
-│   │
-│   ├── controllers/
-│   │   └── payment.controller.ts
-│   │
-│   ├── middleware/
-│   │   └── rate-limit.middleware.ts
-│   │
-│   ├── repositories/
-│   │   └── payment.repository.ts
-│   │
-│   ├── services/
-│   │   ├── idempotency.service.ts
-│   │   ├── payment-processor.service.ts
-│   │   └── payment.service.ts
-│   │
-│   ├── types/
-│   │   └── payment.ts
-│   │
-│   ├── app.ts
-│   └── server.ts
-│
-├── scripts/
-│   ├── concurrent-payment.ts
-│   ├── idempotency-load-test.js
-│   ├── load-test.js
-│   ├── rate-limit-load-test.js
-│   ├── rate-limit-only-test.js
-│   ├── test-db-uniqueness.ts
-│   └── test-rate-limit.ts
-│
-├── docker-compose.yml
-├── prometheus.yml
-├── prisma.config.ts
-├── package.json
-└── README.md
-```
-
----
-
-## Running Locally
-
-### 1. Start infrastructure
+You need Docker and Node.js 24.
 
 ```bash
-docker compose up -d
-```
-
-This starts:
-
-```text
-PostgreSQL
-Redis
-Prometheus
-Grafana
-```
-
-### 2. Install dependencies
-
-```bash
+cp .env.example .env
+docker compose up -d postgres redis
 npm install
-```
-
-### 3. Configure environment
-
-Copy:
-
-```text
-.env.example
-```
-
-to:
-
-```text
-.env
-```
-
-Configure the required environment variables.
-
-### 4. Generate the Prisma client
-
-```bash
 npm run generate
-```
-
-This creates the typed database client in `generated/`. The folder is not in Git, so the API cannot start without this step.
-
-### 5. Apply Prisma migrations
-
-```bash
-npx prisma migrate dev
-```
-
-### 6. Start the API
-
-For development, with automatic restart:
-
-```bash
+npx prisma migrate deploy
 npm run dev
 ```
 
-Or run the compiled version:
+If port 5432 is already in use, change `POSTGRES_PORT` **and** the port in `DATABASE_URL` in `.env`.
+
+In a second terminal:
 
 ```bash
-npm run build
-npm start
+cd web
+npm install
+npm run dev
 ```
 
-API:
+Open http://localhost:5173.
 
-```text
-http://localhost:3000
-```
+### Try Razorpay (optional, no real money)
 
-Prometheus:
+1. In the Razorpay dashboard, switch on **Test Mode** and create API keys.
+2. Put `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` in `.env`, then restart the API.
+3. Click **Pay with Razorpay**, choose **Netbanking**, pick a bank and press **Success**.
+4. Click the retry buttons. "Captured at Razorpay" stays at 1.
 
-```text
-http://localhost:9090
-```
+### Try the webhook without a tunnel
 
-Grafana:
-
-```text
-http://localhost:3001
-```
-
-Metrics:
-
-```text
-http://localhost:3000/metrics
-```
-
----
-
-## Example Payment Request
+Set `RAZORPAY_WEBHOOK_SECRET` in `.env` to any long random text and restart the API. In the dashboard, click **Start a new payment**, then **Retry 5 times** to create an unpaid order. Then run:
 
 ```bash
-curl -X POST http://localhost:3000/api/v1/payments \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: payment-123" \
-  -d '{
-    "userId": "user-123",
-    "amount": 500,
-    "currency": "INR"
-  }'
+npx tsx scripts/send-test-webhook.ts
 ```
 
-Retrying the same request with:
+It sends a signed event twice, then a changed copy. The first marks the payment paid, the second changes nothing, and the third gets 401. Click **Check with Razorpay** to see the delivery count. "Captured at Razorpay" stays 0, because this event is fake.
+
+### Receive a real webhook
+
+Razorpay cannot reach `localhost`, so you need a tunnel: a public URL that forwards to your computer. Razorpay's docs suggest [zrok](https://netfoundry.io/docs/zrok/get-started/) and block some others, including `ngrok.io`.
+
+1. Start a tunnel to port 3000.
+2. In Razorpay (Test Mode), add a webhook with the URL `https://<your-tunnel>/webhooks/razorpay`, the same secret as in `.env`, and the events `payment.captured` and `payment.failed`.
+3. Pay in the dashboard.
+
+The tunnel puts this API on the internet and it has no login. Use it only with Test Mode keys and stop it when you finish.
+
+## Tests
+
+```bash
+npm test
+```
+
+Ten tests run the real app against real PostgreSQL and Redis: retries, 100 requests at once, two users with one key, a changed amount, a lost cache, and webhooks that are repeated, forged, wrong or out of order. GitHub Actions runs the same tests on every push.
+
+More scripts: `npx tsx scripts/concurrent-payment.ts`, and k6 load tests such as `k6 run scripts/load-test.js`.
+
+## Load test results
+
+Measured on one laptop. These are not production numbers.
+
+| Test | Result |
+|---|---|
+| 100 requests at once, same key | 1 payment, 99 conflicts |
+| 100 users for 30 seconds | 1000 payments, about 32 per second, p95 3.2 s |
+| Rate limiter alone, 10 seconds | About 11,600 requests per second, 3,499 allowed |
+
+The payment rate is limited by the simulated 3 second processor, not by the server. The limiter allows 3000 requests at once and refills 50 per second, so about 3,500 in 10 seconds is the expected result.
+
+## Project structure
 
 ```text
-Idempotency-Key: payment-123
+src/
+  app.ts, server.ts      middleware order, start-up
+  routes/                payments, dashboard, webhook
+  controllers/           the idempotency flow
+  services/              locks and cache, payments, Razorpay, webhooks
+  repositories/          all payment queries
+  middleware/            token bucket rate limiter (Redis + Lua)
+  config/                settings, database, Redis, logs, metrics
+prisma/                  database schema and migrations
+web/                     React dashboard
+tests/                   integration tests
+scripts/                 load tests and the test webhook sender
+docs/                    study guide with interview questions
 ```
 
-returns the cached response instead of creating another payment.
+Logs are JSON (Pino). Metrics are at `/metrics`; `docker compose up -d` also starts Prometheus (port 9090) and Grafana (port 3001).
 
----
+## Known limits
 
-## Key Engineering Decisions
+This is a demo of one idea, so these are left out on purpose:
 
-### Why Redis?
-
-Redis provides low-latency access for:
-
-* idempotency response caching
-* distributed locks
-* rate limiting
-
-### Why PostgreSQL uniqueness as well?
-
-Redis provides coordination, but PostgreSQL provides **durable correctness**.
-
-The database constraint protects against duplicate records even if:
-
-* Redis restarts
-* the cache expires
-* multiple application instances race
-* application-level coordination fails
-
-### Why both cache and lock?
-
-They solve different problems.
-
-```text
-Cache → prevents repeated processing after completion
-
-Lock  → prevents concurrent processing before completion
-```
-
-### Why Lua for rate limiting?
-
-The token calculation and token consumption need to be atomic.
-
-A Lua script executes as a single Redis operation, avoiding race conditions between multiple clients.
-
----
-
-## Future Improvements
-
-The project intentionally stops short of implementing several production extensions.
-
-Potential next steps include:
-
-* asynchronous payment reconciliation worker
-* payment processor webhooks
-* Kafka/RabbitMQ for asynchronous processing
-* stronger distributed lock ownership tokens
-* lock renewal for long-running payments
-* authenticated user identity instead of test headers
-* multi-instance deployment
-* Kubernetes deployment
-* distributed tracing with OpenTelemetry
-* alerting through Grafana/Prometheus
-* Redis/PostgreSQL failure recovery strategies
-
-These are deliberately kept outside the current scope to keep the project focused on its core idempotency problem.
-
----
-
-## Interview Talking Points
-
-This project demonstrates practical understanding of:
-
-* API idempotency
-* distributed locking
-* race conditions
-* Redis atomic operations
-* database uniqueness constraints
-* eventual consistency
-* failure semantics
-* rate limiting
-* token bucket algorithms
-* structured logging
-* Prometheus metrics
-* observability
-* load testing
-* Dockerized infrastructure
-* performance benchmarking
-
-The central design principle is:
-
-> **Redis coordinates requests; PostgreSQL guarantees durable correctness.**
+- **No login.** `userId` comes from the request, so anyone can claim to be anyone.
+- **No background reconciliation.** A payment left `PENDING` by a crash waits for a webhook or the "Check with Razorpay" button. A simulated one stays `PENDING`.
+- **If Redis is down, requests hang** while the client reconnects.
+- **No refunds.**

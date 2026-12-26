@@ -8,6 +8,7 @@
     "build": "tsc",
     "start": "node dist/src/server.js",
     "generate": "prisma generate",
+    "test": "node --import tsx --test tests/*.test.ts",
     "postinstall": "prisma skills sync || exit 0"
   },
   "keywords": [],

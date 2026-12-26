@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    # Real databases, the same versions as docker-compose.yml.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: payment_user
+          POSTGRES_PASSWORD: payment_password
+          POSTGRES_DB: payment_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U payment_user -d payment_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    # Throwaway values for the containers above. No real secrets here.
+    env:
+      DATABASE_URL: postgresql://payment_user:payment_password@localhost:5432/payment_db
+      REDIS_URL: redis://localhost:6379
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install and build the API
+        run: |
+          npm ci
+          npm run generate
+          npm run build
+
+      - name: Create the database tables
+        run: npx prisma migrate deploy
+
+      - name: Test
+        run: npm test
+
+      - name: Build the dashboard
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
