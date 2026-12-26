@@ -72,6 +72,24 @@ export async function findPaymentByIdempotencyKey(
   return row ? toPayment(row) : null;
 }
 
+const MAX_LISTED_PAYMENTS = 50;
+
+// For the dashboard: this user's newest payments, with the key that made each.
+export async function listPayments(
+  userId: string
+): Promise<Array<Payment & { idempotencyKey: string }>> {
+  const rows = await prisma.payment.findMany({
+    where: { userId },
+    orderBy: { createdAt: "desc" },
+    take: MAX_LISTED_PAYMENTS,
+  });
+
+  return rows.map((row) => ({
+    ...toPayment(row),
+    idempotencyKey: row.idempotencyKey,
+  }));
+}
+
 export async function updatePaymentStatus(
   paymentId: string,
   status: PaymentStatus
