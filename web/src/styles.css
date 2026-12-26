@@ -61,6 +61,12 @@ section {
   background: #f1f8f5;
 }
 
+.razorpay {
+  --accent: #1f4fbf;
+  grid-column: 1 / -1;
+  background: #f2f6fe;
+}
+
 section h2 {
   color: var(--accent);
 }
@@ -95,7 +101,7 @@ button {
 }
 
 /* "Start a new payment" is less important, so it is only outlined. */
-.solution button:last-of-type {
+section:not(.problem) button:last-of-type {
   background: transparent;
   color: var(--accent);
 }
@@ -117,7 +123,7 @@ button:disabled {
 
 .summary {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
   gap: 12px;
   margin: 16px 0;
 }

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { redis } from "../config/redis.js";
+import { PaymentProvider } from "../types/payment.js";
 
 const IDEMPOTENCY_TTL_SECONDS = 60 * 60; // 1 hour
 const IDEMPOTENCY_LOCK_TTL_SECONDS = 10;
@@ -12,8 +13,12 @@ interface CachedResponse {
 
 // Identifies what was requested, so we can tell a real retry
 // from the same key being reused for a different payment.
-export function createFingerprint(amount: number, currency: string): string {
-  return `${amount}:${currency}`;
+export function createFingerprint(
+  provider: PaymentProvider,
+  amount: number,
+  currency: string
+): string {
+  return `${provider}:${amount}:${currency}`;
 }
 
 // Two users may pick the same idempotency key, so the user is part of every

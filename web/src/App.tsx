@@ -1,64 +1,7 @@
 import { useState } from "react";
-import {
-  listPayments,
-  newIdempotencyKey,
-  sendPayment,
-  type Attempt,
-  type Payment,
-} from "./api";
-
-// A new customer on every page load, so old test data never mixes in.
-const USER_ID = `demo-${newIdempotencyKey().slice(0, 8)}`;
-
-const rupees = (paise: number) =>
-  (paise / 100).toLocaleString("en-IN", { style: "currency", currency: "INR" });
-
-// Sends payments and remembers what happened. Each panel gets its own copy.
-function usePayments(amount: number) {
-  const [attempts, setAttempts] = useState<Attempt[]>([]);
-  const [payments, setPayments] = useState<Payment[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  async function sendOne(key: string) {
-    const attempt = await sendPayment(USER_ID, amount, key);
-    setAttempts((previous) => [...previous, attempt]);
-  }
-
-  async function send(keys: string[], mode: "together" | "one by one") {
-    setBusy(true);
-    setError(null);
-
-    try {
-      if (mode === "together") {
-        await Promise.all(keys.map(sendOne));
-      } else {
-        for (const key of keys) {
-          await sendOne(key);
-        }
-      }
-
-      // Count what the database really has, not what the replies claimed.
-      setPayments(await listPayments(USER_ID));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function reset() {
-    setAttempts([]);
-    setPayments([]);
-    setError(null);
-  }
-
-  // The list has all of this user's payments. Keep the ones this panel made.
-  const keys = new Set(attempts.map((attempt) => attempt.idempotencyKey));
-  const ownPayments = payments.filter((p) => keys.has(p.idempotencyKey));
-
-  return { attempts, payments: ownPayments, busy, error, send, reset };
-}
+import { newIdempotencyKey, type Attempt, type Payment } from "./api";
+import { RazorpayDemo } from "./RazorpayDemo";
+import { AttemptsTable, rupees, Summary, usePayments } from "./shared";
 
 function Results({
   attempts,
@@ -73,55 +16,14 @@ function Results({
 
   return (
     <>
-      <dl className="summary">
-        <div>
-          <dt>Requests sent</dt>
-          <dd>{attempts.length}</dd>
-        </div>
-        <div>
-          <dt>Payments in database</dt>
-          <dd>{payments.length}</dd>
-        </div>
-        <div>
-          <dt>Total charged</dt>
-          <dd>{rupees(charged)}</dd>
-        </div>
-      </dl>
-
-      {attempts.length > 0 && (
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>Key</th>
-                <th>Status</th>
-                <th>Payment</th>
-                <th>Time</th>
-              </tr>
-            </thead>
-            <tbody>
-              {attempts.map((attempt, index) => (
-                <tr key={index}>
-                  <td>{index + 1}</td>
-                  <td>
-                    <code>{attempt.idempotencyKey.slice(0, 8)}</code>
-                  </td>
-                  <td>{attempt.httpStatus || "No reply"}</td>
-                  <td>
-                    {attempt.paymentId ? (
-                      <code>{attempt.paymentId.slice(0, 8)}</code>
-                    ) : (
-                      attempt.error
-                    )}
-                  </td>
-                  <td>{attempt.durationMs} ms</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <Summary
+        items={[
+          ["Requests sent", attempts.length],
+          ["Payments in database", payments.length],
+          ["Total charged", rupees(charged)],
+        ]}
+      />
+      <AttemptsTable attempts={attempts} />
     </>
   );
 }
@@ -138,7 +40,8 @@ export function App() {
 
   // Browsers open only about 6 connections to one server, so if both panels
   // sent together, one would wait in line and its results would mislead.
-  const locked = problem.busy || solution.busy;
+  const [razorpayBusy, setRazorpayBusy] = useState(false);
+  const locked = problem.busy || solution.busy || razorpayBusy;
 
   function startNewPayment() {
     setSharedKey(newIdempotencyKey());
@@ -209,6 +112,12 @@ export function App() {
         {solution.error && <p role="alert">{solution.error}</p>}
         <Results attempts={solution.attempts} payments={solution.payments} />
       </section>
+
+      <RazorpayDemo
+        amount={amount}
+        disabled={locked || !validAmount}
+        onBusyChange={setRazorpayBusy}
+      />
     </main>
   );
 }

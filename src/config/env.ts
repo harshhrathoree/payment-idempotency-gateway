@@ -14,4 +14,9 @@ export const env = {
 
   processingDelayMs:
     Number(process.env.PAYMENT_PROCESSING_DELAY_MS) || 3000,
+
+  // Optional. Without them, only simulated payments work.
+  razorpayKeyId: process.env.RAZORPAY_KEY_ID || "",
+  razorpayKeySecret: process.env.RAZORPAY_KEY_SECRET || "",
+  razorpayWebhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET || "",
 };

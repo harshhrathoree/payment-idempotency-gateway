@@ -7,11 +7,17 @@ import {
 
 import {
   createPayment,
+  findPaymentById,
   findPaymentByIdempotencyKey,
+  markPaid,
+  saveProviderOrder,
   updatePaymentStatus,
 } from "../repositories/payment.repository.js";
 
+import { logger } from "../config/logger.js";
+import { paymentSuccessTotal } from "../config/metrics.js";
 import { chargePayment } from "./payment-processor.service.js";
+import { createOrder, listOrderPayments } from "./razorpay.service.js";
 
 interface ProcessPaymentResult {
   payment: Payment;
@@ -43,6 +49,13 @@ export async function processPayment(
     return { payment: existing, created: false };
   }
 
+  if (input.provider === "RAZORPAY") {
+    return {
+      payment: await startRazorpayPayment(pendingPayment),
+      created: true,
+    };
+  }
+
   const processorResult = await chargePayment();
 
   if (processorResult === "SUCCESS") {
@@ -60,4 +73,62 @@ export async function processPayment(
   }
 
   return { payment: pendingPayment, created: true };
+}
+
+// Creates the order. The payment stays PENDING until the customer pays.
+async function startRazorpayPayment(payment: Payment): Promise<Payment> {
+  try {
+    const order = await createOrder({
+      amount: payment.amount,
+      currency: payment.currency,
+      receipt: payment.id,
+    });
+
+    return await saveProviderOrder(payment.id, order.id);
+  } catch (error) {
+    // Safe to call this FAILED, even after a timeout: nobody received
+    // the order ID, so nobody can pay that order.
+    logger.error({ err: error, paymentId: payment.id }, "Razorpay order failed");
+
+    return updatePaymentStatus(payment.id, "FAILED");
+  }
+}
+
+export interface SyncResult {
+  payment: Payment;
+  capturedCount: number;
+  capturedTotal: number;
+}
+
+// Asks Razorpay what really happened. We never trust the browser for this.
+export async function syncPayment(
+  paymentId: string
+): Promise<SyncResult | null> {
+  const payment = await findPaymentById(paymentId);
+
+  if (!payment) {
+    return null;
+  }
+
+  if (!payment.providerOrderId) {
+    return { payment, capturedCount: 0, capturedTotal: 0 };
+  }
+
+  const attempts = await listOrderPayments(payment.providerOrderId);
+  const captured = attempts.filter((attempt) => attempt.status === "captured");
+
+  const match = captured.find(
+    (attempt) =>
+      attempt.amount === payment.amount && attempt.currency === payment.currency
+  );
+
+  if (match && (await markPaid(payment.id, match.id))) {
+    paymentSuccessTotal.inc();
+  }
+
+  return {
+    payment: (await findPaymentById(paymentId)) ?? payment,
+    capturedCount: captured.length,
+    capturedTotal: captured.reduce((sum, attempt) => sum + attempt.amount, 0),
+  };
 }

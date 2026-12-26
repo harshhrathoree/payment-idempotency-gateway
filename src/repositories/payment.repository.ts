@@ -19,6 +19,9 @@ function toPayment(row: PaymentRow): Payment {
     amount: Number(row.amount),
     currency: row.currency,
     status: row.status,
+    provider: row.provider,
+    providerOrderId: row.providerOrderId,
+    providerPaymentId: row.providerPaymentId,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -40,6 +43,7 @@ export async function createPayment(
         amount: BigInt(input.amount),
         currency: input.currency,
         status: input.status,
+        provider: input.provider,
       },
     });
 
@@ -104,4 +108,45 @@ export async function updatePaymentStatus(
   });
 
   return toPayment(row);
+}
+
+export async function findPaymentById(id: string): Promise<Payment | null> {
+  const row = await prisma.payment.findUnique({ where: { id } });
+
+  return row ? toPayment(row) : null;
+}
+
+export async function findPaymentByOrderId(
+  providerOrderId: string
+): Promise<Payment | null> {
+  const row = await prisma.payment.findUnique({ where: { providerOrderId } });
+
+  return row ? toPayment(row) : null;
+}
+
+export async function saveProviderOrder(
+  paymentId: string,
+  providerOrderId: string
+): Promise<Payment> {
+  const row = await prisma.payment.update({
+    where: { id: paymentId },
+    data: { providerOrderId },
+  });
+
+  return toPayment(row);
+}
+
+// Returns true only for the call that really changed the payment. The check
+// and the change are one SQL statement, so repeated calls are harmless.
+export async function markPaid(
+  paymentId: string,
+  providerPaymentId: string,
+  db: Prisma.TransactionClient = prisma
+): Promise<boolean> {
+  const { count } = await db.payment.updateMany({
+    where: { id: paymentId, status: { not: "SUCCESS" } },
+    data: { status: "SUCCESS", providerPaymentId },
+  });
+
+  return count === 1;
 }

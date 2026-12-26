@@ -4,15 +4,18 @@ export interface Payment {
   amount: number; // in paise
   currency: string;
   status: "PENDING" | "SUCCESS" | "FAILED";
+  providerOrderId: string | null;
   createdAt: string;
   idempotencyKey: string;
 }
+
+export type Provider = "simulated" | "razorpay";
 
 // What happened when we sent one request.
 export interface Attempt {
   idempotencyKey: string;
   httpStatus: number; // 0 means no reply arrived
-  paymentId: string | null;
+  payment: Omit<Payment, "idempotencyKey"> | null;
   error: string | null;
   durationMs: number;
 }
@@ -25,12 +28,13 @@ export function newIdempotencyKey(): string {
 export async function sendPayment(
   userId: string,
   amount: number,
-  idempotencyKey: string
+  idempotencyKey: string,
+  provider: Provider = "simulated"
 ): Promise<Attempt> {
   const startedAt = performance.now();
 
   let httpStatus = 0;
-  let paymentId: string | null = null;
+  let payment: Attempt["payment"] = null;
   let error: string | null = null;
 
   try {
@@ -40,13 +44,13 @@ export async function sendPayment(
         "Content-Type": "application/json",
         "Idempotency-Key": idempotencyKey,
       },
-      body: JSON.stringify({ userId, amount, currency: "INR" }),
+      body: JSON.stringify({ userId, amount, currency: "INR", provider }),
     });
 
     httpStatus = response.status;
 
     const body = await response.json();
-    paymentId = body.payment?.id ?? null;
+    payment = body.payment ?? null;
     error = body.error ?? null;
   } catch {
     // We cannot know if the server did the work. Retry with the SAME key.
@@ -56,23 +60,42 @@ export async function sendPayment(
   return {
     idempotencyKey,
     httpStatus,
-    paymentId,
+    payment,
     error,
     durationMs: Math.round(performance.now() - startedAt),
   };
 }
 
-export async function listPayments(userId: string): Promise<Payment[]> {
-  const response = await fetch(
-    `/api/v1/payments?userId=${encodeURIComponent(userId)}`
-  );
+async function request<T>(path: string, method = "GET"): Promise<T> {
+  const response = await fetch(`/api/v1${path}`, { method });
 
   // fetch does not throw for 4xx or 5xx, so check it ourselves.
   if (!response.ok) {
-    throw new Error(`Could not load payments (HTTP ${response.status})`);
+    throw new Error(`The server replied HTTP ${response.status}`);
   }
 
-  const body = await response.json();
+  return response.json();
+}
 
-  return body.payments;
+export async function listPayments(userId: string): Promise<Payment[]> {
+  const { payments } = await request<{ payments: Payment[] }>(
+    `/payments?userId=${encodeURIComponent(userId)}`
+  );
+
+  return payments;
+}
+
+export function getConfig() {
+  return request<{ razorpayKeyId: string | null }>("/config");
+}
+
+// What Razorpay itself says about this payment.
+export interface Proof {
+  payment: Omit<Payment, "idempotencyKey">;
+  capturedCount: number;
+  capturedTotal: number;
+}
+
+export function syncPayment(paymentId: string) {
+  return request<Proof>(`/payments/${paymentId}/sync`, "POST");
 }

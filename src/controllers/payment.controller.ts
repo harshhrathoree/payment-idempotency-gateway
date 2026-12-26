@@ -1,5 +1,7 @@
 import { Request, Response } from "express";
 import { processPayment } from "../services/payment.service.js";
+import { isRazorpayConfigured } from "../services/razorpay.service.js";
+import { PaymentProvider } from "../types/payment.js";
 import { findPaymentByIdempotencyKey } from "../repositories/payment.repository.js";
 import {
   createFingerprint,
@@ -21,8 +23,16 @@ import {
 
 const SUPPORTED_CURRENCIES = ["INR"];
 
+const RAZORPAY_MINIMUM_AMOUNT = 100; // 1 rupee
+
+const PROVIDERS = new Map<unknown, PaymentProvider>([
+  [undefined, "SIMULATED"],
+  ["simulated", "SIMULATED"],
+  ["razorpay", "RAZORPAY"],
+]);
+
 const KEY_REUSED_ERROR =
-  "Idempotency-Key was already used with a different amount or currency";
+  "Idempotency-Key was already used with a different amount, currency or provider";
 
 export async function createPayment(
   req: Request,
@@ -77,7 +87,29 @@ export async function createPayment(
     });
   }
 
-  const fingerprint = createFingerprint(amount, currency);
+  const provider = PROVIDERS.get(req.body.provider);
+
+  if (!provider) {
+    return res.status(400).json({
+      error: "provider must be simulated or razorpay",
+    });
+  }
+
+  if (provider === "RAZORPAY") {
+    if (!isRazorpayConfigured()) {
+      return res.status(503).json({
+        error: "Razorpay keys are missing. Add them to .env",
+      });
+    }
+
+    if (amount < RAZORPAY_MINIMUM_AMOUNT) {
+      return res.status(400).json({
+        error: "Razorpay needs at least 100 paise",
+      });
+    }
+  }
+
+  const fingerprint = createFingerprint(provider, amount, currency);
 
   const cachedResponse = await getCachedResponse(userId, idempotencyKey);
 
@@ -143,6 +175,7 @@ export async function createPayment(
         amount,
         currency,
         idempotencyKey,
+        provider,
       });
 
       payment = result.payment;
@@ -152,7 +185,11 @@ export async function createPayment(
 
         if (payment.status === "SUCCESS") paymentSuccessTotal.inc();
         if (payment.status === "FAILED") paymentFailedTotal.inc();
-        if (payment.status === "PENDING") paymentTimeoutTotal.inc();
+        // A new Razorpay payment is PENDING because the customer has not paid
+        // yet. Only a simulated one is PENDING because of a timeout.
+        if (payment.status === "PENDING" && provider === "SIMULATED") {
+          paymentTimeoutTotal.inc();
+        }
       }
 
       req.log.info(
@@ -165,7 +202,13 @@ export async function createPayment(
       );
     }
 
-    if (createFingerprint(payment.amount, payment.currency) !== fingerprint) {
+    const actual = createFingerprint(
+      payment.provider,
+      payment.amount,
+      payment.currency
+    );
+
+    if (actual !== fingerprint) {
       req.log.warn("Idempotency-Key reused with a different request");
 
       return res.status(422).json({
