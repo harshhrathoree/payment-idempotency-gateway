@@ -130,10 +130,14 @@ prisma/                  database schema and migrations
 web/                     React dashboard
 tests/                   integration tests
 scripts/                 load tests and the test webhook sender
-docs/                    study guide with interview questions
+docs/                    a page per phase, decisions, study guide
 ```
 
 Logs are JSON (Pino). Metrics are at `/metrics`; `docker compose up -d` also starts Prometheus (port 9090) and Grafana (port 3001).
+
+## Documentation
+
+[docs/](docs/README.md) explains every file, phase by phase, with interview questions. [Decisions](docs/decisions.md) covers why each tool and approach was chosen over the alternatives.
 
 ## Known limits
 
