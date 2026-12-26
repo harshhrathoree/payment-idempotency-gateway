@@ -34,6 +34,21 @@ model Payment {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
+  webhookEvents WebhookEvent[]
+
   @@unique([userId, idempotencyKey])
   @@map("payments")
+}
+
+// One row per Razorpay event, however many times it is delivered.
+model WebhookEvent {
+  id         String   @id // Razorpay's own event ID
+  type       String
+  deliveries Int      @default(1)
+  paymentId  String?  @map("payment_id")
+  payment    Payment? @relation(fields: [paymentId], references: [id])
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([paymentId])
+  @@map("webhook_events")
 }

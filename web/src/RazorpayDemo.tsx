@@ -190,6 +190,14 @@ export function RazorpayDemo({
           ["Total charged", rupees(proof?.capturedTotal ?? 0)],
         ]}
       />
+      {proof && proof.webhook.events > 0 && (
+        <p>
+          Razorpay webhooks delivered{" "}
+          <strong>{proof.webhook.deliveries}</strong> times for{" "}
+          <strong>{proof.webhook.events}</strong> event(s). Repeats changed
+          nothing.
+        </p>
+      )}
       <AttemptsTable attempts={razorpay.attempts} />
     </section>
   );

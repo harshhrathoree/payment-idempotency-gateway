@@ -18,6 +18,7 @@ import { logger } from "../config/logger.js";
 import { paymentSuccessTotal } from "../config/metrics.js";
 import { chargePayment } from "./payment-processor.service.js";
 import { createOrder, listOrderPayments } from "./razorpay.service.js";
+import { countWebhooks } from "./webhook.service.js";
 
 interface ProcessPaymentResult {
   payment: Payment;
@@ -98,6 +99,7 @@ export interface SyncResult {
   payment: Payment;
   capturedCount: number;
   capturedTotal: number;
+  webhook: { events: number; deliveries: number };
 }
 
 // Asks Razorpay what really happened. We never trust the browser for this.
@@ -110,8 +112,10 @@ export async function syncPayment(
     return null;
   }
 
+  const webhook = await countWebhooks(paymentId);
+
   if (!payment.providerOrderId) {
-    return { payment, capturedCount: 0, capturedTotal: 0 };
+    return { payment, capturedCount: 0, capturedTotal: 0, webhook };
   }
 
   const attempts = await listOrderPayments(payment.providerOrderId);
@@ -130,5 +134,6 @@ export async function syncPayment(
     payment: (await findPaymentById(paymentId)) ?? payment,
     capturedCount: captured.length,
     capturedTotal: captured.reduce((sum, attempt) => sum + attempt.amount, 0),
+    webhook,
   };
 }

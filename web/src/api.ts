@@ -94,6 +94,7 @@ export interface Proof {
   payment: Omit<Payment, "idempotencyKey">;
   capturedCount: number;
   capturedTotal: number;
+  webhook: { events: number; deliveries: number };
 }
 
 export function syncPayment(paymentId: string) {

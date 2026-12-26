@@ -1,12 +1,16 @@
 import express, { type ErrorRequestHandler } from "express";
 import paymentRoutes from "./routes/payment.routes.js";
 import dashboardRoutes from "./routes/dashboard.routes.js";
+import webhookRoutes from "./routes/webhook.routes.js";
 import { rateLimit } from "./middleware/rate-limit.middleware.js";
 import {pinoHttp} from "pino-http";
 import { randomUUID } from "node:crypto";
 import { logger } from "./config/logger.js";
 import { register } from "./config/metrics.js";
 const app = express();
+
+// Before express.json(): the signature covers the raw bytes of the body.
+app.use("/webhooks", webhookRoutes);
 
 app.use(express.json());
 
