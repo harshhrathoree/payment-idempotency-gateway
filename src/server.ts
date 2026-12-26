@@ -11,7 +11,13 @@ async function startServer() {
     await checkPostgresConnection();
     await checkRedisConnection();
 
-    app.listen(env.port, () => {
+    app.listen(env.port, (error) => {
+      // Express 5 reports problems here too, such as a port already in use.
+      if (error) {
+        logger.error({ err: error }, "Failed to start server");
+        process.exit(1);
+      }
+
       logger.info(
         { port: env.port },
         "Server started"
